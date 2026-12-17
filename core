@@ -1,0 +1,185 @@
+using Fusion;
+using UnityEngine;
+
+namespace Crawlers
+{
+    public enum OreType : byte { Yellow, Purple, BlueSmall, BlueMedium, BlueBig, GreenSmall, GreenMedium, GreenBig }
+    public enum ItemType : byte { None, Pickaxe, Crystal, TNT, BearTrap, Egg }
+    public enum ShopCategory { Backpack, Item, Cosmetic, Level }
+    public enum MatchMode : byte { OneMonster, TwoMonsters, ShapeShifter, Infection }
+    public enum DeathKind : byte { HeadBite, NeckSnap, Explosion, Trap, Bleedout }
+    public enum Role : byte { Human, Monster }
+
+    [System.Serializable]
+    public class MonsterDef
+    {
+        public string name;
+        public int unlockLevel;
+        public NetworkObject aiPrefab;   // roaming AI version, filled in by the map builder
+        public MonsterDef() { }
+        public MonsterDef(string n, int lvl) { name = n; unlockLevel = lvl; }
+    }
+
+    [System.Serializable]
+    public class OreDef
+    {
+        public string name;
+        public OreType type;
+        public int coins;
+        public int hitsToBreak;
+        public float mainMineWeight;  // spawn weight in the starter mine
+        public float deepMineWeight;  // spawn weight in the level-20 mine
+        public Color color;
+        public float size = 1f;
+        public int crystals = 1;      // 1 = single crystal, 4 = medium cluster, 12 = popcorn cluster
+        public OreDef() { }
+        public OreDef(string n, OreType t, int c, int hits, float main, float deep, Color col, float s, int count)
+        { name = n; type = t; coins = c; hitsToBreak = hits; mainMineWeight = main; deepMineWeight = deep; color = col; size = s; crystals = count; }
+    }
+
+    [System.Serializable]
+    public class ShopItem
+    {
+        public string id;
+        public string displayName;
+        public ShopCategory category;
+        public int price;
+        public int backpackSlots;     // backpacks only
+        public ItemType item;         // library items only
+        public int cosmeticIndex = -1;
+        public ShopItem() { }
+        public ShopItem(string i, string n, ShopCategory c, int p, int slots = 0, ItemType it = ItemType.None, int cos = -1)
+        { id = i; displayName = n; category = c; price = p; backpackSlots = slots; item = it; cosmeticIndex = cos; }
+    }
+
+    /// <summary>Every tunable number lives here. The map builder creates Resources/GameConfig.asset.</summary>
+    [CreateAssetMenu(menuName = "Crawlers VR/Game Config")]
+    public class GameConfig : ScriptableObject
+    {
+        static GameConfig _i;
+        public static GameConfig I
+        {
+            get
+            {
+                if (_i) return _i;
+                _i = Resources.Load<GameConfig>("GameConfig");
+                if (!_i) _i = CreateInstance<GameConfig>();
+                return _i;
+            }
+        }
+
+        [Header("Network prefabs (set by Crawlers VR > Build Everything)")]
+        public NetworkObject playerPrefab;
+        public NetworkObject oreNodePrefab;
+        public NetworkObject crystalPrefab;
+        public NetworkObject pickaxePrefab;
+        public NetworkObject tntPrefab;
+        public NetworkObject bearTrapPrefab;
+        public NetworkObject eggPrefab;
+
+        [Header("Be the Monster")]
+        public float matchSeconds = 150f;          // 2:30
+        public float queueCountdown = 10f;
+        public int minPlayersForMatch = 2;
+        public int coinsPerKill = 50;
+        public float shapeShiftSeconds = 12f;
+        public float shapeShiftCooldown = 20f;
+        public float monsterRespawnSeconds = 4f;
+
+        [Header("Levels")]
+        public int xpPerLevelBase = 100;           // XP needed for level N = base * N
+        public int xpPerKill = 60;
+        public int xpPerSurvive = 120;
+        public int coinsPerXp = 10;                // depositing 10 coins of crystals = 1 XP
+        public int coinsPerBoughtLevel = 1000;
+        public int deepMineLevel = 20;
+        public int maxLevel = 999;
+
+        [Header("Monsters (index 0 is free)")]
+        public MonsterDef[] monsters =
+        {
+            new MonsterDef("The Hollow Elf", 0),
+            new MonsterDef("Frostjaw", 60),
+            new MonsterDef("Tinsel Stalker", 80),
+            new MonsterDef("Krampus", 100),
+            new MonsterDef("The Gift Wrapped", 120),
+        };
+
+        [Header("Ores (crystals)")]
+        public OreDef[] ores =
+        {
+            new OreDef("Yellow diamond",        OreType.Yellow,      30,  3, 6f, 1.0f, new Color(1f, .82f, .15f), .55f, 3),
+            new OreDef("Purple diamond",        OreType.Purple,      50,  4, 3f, 0.7f, new Color(.62f, .25f, 1f), .6f, 3),
+            new OreDef("Small blue diamond",    OreType.BlueSmall,   150, 5, 0f, 4.0f, new Color(.25f, .6f, 1f), .45f, 1),
+            new OreDef("Medium blue diamond",   OreType.BlueMedium,  250, 6, 0f, 2.5f, new Color(.25f, .6f, 1f), .7f, 4),
+            new OreDef("Big blue diamond",      OreType.BlueBig,     350, 8, 0f, 1.2f, new Color(.25f, .6f, 1f), 1.0f, 12),
+            new OreDef("Little green emerald",  OreType.GreenSmall,  200, 5, 0f, 3.0f, new Color(.15f, 1f, .45f), .45f, 1),
+            new OreDef("Medium green emerald",  OreType.GreenMedium, 400, 7, 0f, 1.6f, new Color(.15f, 1f, .45f), .7f, 4),
+            new OreDef("Big green emerald",     OreType.GreenBig,    650, 9, 0f, 0.8f, new Color(.15f, 1f, .45f), 1.0f, 12),
+        };
+        public float oreRespawnSeconds = 45f;
+
+        [Header("Shop")]
+        public ShopItem[] shop =
+        {
+            new ShopItem("backpack_small", "Small backpack (4 slots)", ShopCategory.Backpack, 400, 4),
+            new ShopItem("backpack_med",   "Backpack (8 slots)",       ShopCategory.Backpack, 1200, 8),
+            new ShopItem("backpack_big",   "Big backpack (14 slots)",  ShopCategory.Backpack, 3000, 14),
+            new ShopItem("tnt",      "TNT",        ShopCategory.Item, 300, 0, ItemType.TNT),
+            new ShopItem("beartrap", "Bear trap",  ShopCategory.Item, 250, 0, ItemType.BearTrap),
+            new ShopItem("egg",      "Egg",        ShopCategory.Item, 20,  0, ItemType.Egg),
+            new ShopItem("hat_santa", "Santa hat",  ShopCategory.Cosmetic, 400, 0, ItemType.None, 0),
+            new ShopItem("antlers",   "Antlers",    ShopCategory.Cosmetic, 600, 0, ItemType.None, 1),
+            new ShopItem("scarf",     "Scarf",      ShopCategory.Cosmetic, 250, 0, ItemType.None, 2),
+            new ShopItem("goggles",   "Snow goggles", ShopCategory.Cosmetic, 800, 0, ItemType.None, 3),
+            new ShopItem("level",     "Buy 1 level", ShopCategory.Level, 1000),
+        };
+
+        [Header("Monster AI")]
+        public float calmSpeed = 2.2f;
+        public float chaseMultiplier = 1.3f;       // 30% faster when it can see you
+        public float sightRange = 24f;
+        public float sightAngle = 80f;
+        public float hearingRange = 18f;
+        public float loudVoice = 0.06f;
+        public float fastMoveSpeed = 3.2f;
+        public float killDistance = 1.6f;
+        public int roamingMonsters = 3;
+        public float aiRespawnSeconds = 30f;
+
+        [Header("Player")]
+        public float maxBlood = 100f;
+        public float armRipDamage = 45f;
+        public float bleedPerSecond = 3f;
+        public float lobbyHealPerSecond = 10f;
+        public float punchSpeed = 2.6f;
+        public float punchForce = 4.5f;
+
+        public OreDef Ore(OreType t) { foreach (var o in ores) if (o.type == t) return o; return ores[0]; }
+        public ShopItem Shop(string id) { foreach (var s in shop) if (s.id == id) return s; return null; }
+        public int XpForLevel(int level) => xpPerLevelBase * Mathf.Max(1, level);
+
+        public NetworkObject PrefabFor(ItemType t)
+        {
+            switch (t)
+            {
+                case ItemType.Pickaxe: return pickaxePrefab;
+                case ItemType.Crystal: return crystalPrefab;
+                case ItemType.TNT: return tntPrefab;
+                case ItemType.BearTrap: return bearTrapPrefab;
+                case ItemType.Egg: return eggPrefab;
+            }
+            return null;
+        }
+
+        public static string ItemName(ItemType t)
+        {
+            switch (t)
+            {
+                case ItemType.BearTrap: return "Bear trap";
+                case ItemType.TNT: return "TNT";
+                default: return t.ToString();
+            }
+        }
+    }
+}
