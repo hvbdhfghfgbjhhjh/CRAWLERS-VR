@@ -1,0 +1,791 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using Fusion;
+using Unity.AI.Navigation;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.AI;
+using UnityEngine.SceneManagement;
+using Object = UnityEngine.Object;
+using Random = UnityEngine.Random;
+
+namespace Crawlers.EditorTools
+{
+    /// <summary>
+    /// One click builds the whole game: layers, materials, network prefabs, the snowy Christmas map
+    /// (lodge lobby, woods, mine, level-20 deep mine, Be the Monster arena), the VR rig, managers,
+    /// navmesh, and the scene in Build Settings.  Menu: Crawlers VR > Build Everything.
+    /// </summary>
+    public static class CrawlersBuilder
+    {
+        const string Root = "Assets/CrawlersVR";
+        const string Gen = Root + "/Generated";
+        const string PrefabDir = Root + "/Prefabs";
+        const string ResDir = Root + "/Resources";
+        const string ScenePath = Root + "/Scenes/CrawlersVR.unity";
+
+        static readonly Vector3 ArenaCenter = new Vector3(220, 0, 0);
+        static int assetCounter;
+
+        [MenuItem("Crawlers VR/Build Everything", priority = 0)]
+        public static void BuildEverything()
+        {
+            if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+            try
+            {
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Layers and folders", .05f);
+                EnsureLayers();
+                EnsureFolders();
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Material templates", .1f);
+                MakeMaterialTemplates();
+                var cfg = EnsureConfig();
+
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Network prefabs", .2f);
+                BuildPrefabs(cfg);
+
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Map", .35f);
+                var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                Random.InitState(1225);
+                SetupLighting();
+                var world = new GameObject("World").transform;
+                BuildGround(world);
+                BuildLobby(world);
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Woods", .5f);
+                BuildWoods(world);
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Mines", .6f);
+                BuildMines(world);
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Be the Monster arena", .7f);
+                BuildArena(world);
+                MarkStatic(world.gameObject);
+
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Player rig and managers", .78f);
+                BuildRig();
+                BuildManagers();
+
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Navmesh", .85f);
+                BakeNavMesh();
+
+                EditorUtility.DisplayProgressBar("Crawlers VR", "Saving", .95f);
+                foreach (var go in scene.GetRootGameObjects()) Persist(go);
+                Directory.CreateDirectory(Path.GetDirectoryName(ScenePath));
+                EditorSceneManager.SaveScene(scene, ScenePath);
+                EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(ScenePath, true) };
+                AssetDatabase.SaveAssets();
+                Debug.Log("[Crawlers] Built everything. Open Crawlers VR > Apply Quest Settings next, then press Play or Build And Run.");
+                EditorUtility.DisplayDialog("Crawlers VR", "Map, prefabs and scene are built.\n\nNext:\n1. Crawlers VR > Apply Quest Settings\n2. Set your Photon App ID (Fusion > Realtime Settings)\n3. Build And Run to your Quest.", "OK");
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+                EditorUtility.DisplayDialog("Crawlers VR", "Build failed: " + e.Message + "\nSee the Console for details.", "OK");
+            }
+            finally { EditorUtility.ClearProgressBar(); }
+        }
+
+        // ------------------------------------------------------------------ setup
+        static void EnsureLayers()
+        {
+            var tm = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/TagManager.asset")[0]);
+            var layers = tm.FindProperty("layers");
+            foreach (var name in new[] { "CrawlersPlayer", "CrawlersItem" })
+            {
+                bool exists = false; int free = -1;
+                for (int i = 8; i < 32; i++)
+                {
+                    var p = layers.GetArrayElementAtIndex(i);
+                    if (p.stringValue == name) exists = true;
+                    if (free < 0 && string.IsNullOrEmpty(p.stringValue)) free = i;
+                }
+                if (!exists && free >= 0) layers.GetArrayElementAtIndex(free).stringValue = name;
+            }
+            tm.ApplyModifiedProperties();
+        }
+
+        static void EnsureFolders()
+        {
+            foreach (var d in new[] { Gen, PrefabDir, ResDir, ResDir + "/CrawlersMats", Root + "/Scenes" })
+                Directory.CreateDirectory(d);
+            AssetDatabase.Refresh();
+        }
+
+        static void MakeMaterialTemplates()
+        {
+            Shader lit = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+            Shader unlit = Shader.Find("Universal Render Pipeline/Unlit") ?? Shader.Find("Unlit/Color");
+            Shader fade = Shader.Find("Sprites/Default");
+            if (UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline == null)
+                Debug.LogWarning("[Crawlers] No URP asset is active. Create the project from the Universal 3D template for the intended look and Quest performance.");
+            SaveTemplate("Lit", lit, false);
+            SaveTemplate("LitEmissive", lit, true);   // keeps the emission shader variant in Quest builds
+            SaveTemplate("Unlit", unlit, false);
+            SaveTemplate("Fade", fade, false);
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+        }
+
+        static void SaveTemplate(string name, Shader s, bool emissive)
+        {
+            string path = $"{ResDir}/CrawlersMats/{name}.mat";
+            if (AssetDatabase.LoadAssetAtPath<Material>(path)) return;
+            var m = new Material(s) { name = name };
+            if (emissive) { m.EnableKeyword("_EMISSION"); if (m.HasProperty("_EmissionColor")) m.SetColor("_EmissionColor", Color.white); }
+            AssetDatabase.CreateAsset(m, path);
+        }
+
+        static GameConfig EnsureConfig()
+        {
+            string path = ResDir + "/GameConfig.asset";
+            var cfg = AssetDatabase.LoadAssetAtPath<GameConfig>(path);
+            if (!cfg) { cfg = ScriptableObject.CreateInstance<GameConfig>(); AssetDatabase.CreateAsset(cfg, path); }
+            return cfg;
+        }
+
+        // ------------------------------------------------------------------ prefabs
+        static void BuildPrefabs(GameConfig cfg)
+        {
+            int playerLayer = LayerMask.NameToLayer("CrawlersPlayer");
+            int itemLayer = LayerMask.NameToLayer("CrawlersItem");
+
+            var player = new GameObject("Player");
+            var pno = NO(player);
+            player.AddComponent<NetworkPlayer>();
+            if (playerLayer >= 0) player.layer = playerLayer;
+            cfg.playerPrefab = SavePrefab(player, "Player").GetComponent<NetworkObject>();
+
+            for (int i = 0; i < cfg.monsters.Length; i++)
+            {
+                var m = new GameObject("Monster_" + i);
+                var no = NO(m);
+                SetFlags(no, "MasterClientObject", "AllowStateAuthorityOverride");
+                m.AddComponent<NetworkTransform>();
+                var agent = m.AddComponent<NavMeshAgent>();
+                agent.radius = .5f; agent.height = 2.4f; agent.speed = cfg.calmSpeed;
+                var ai = m.AddComponent<MonsterAI>(); ai.monsterIndex = i;
+                var body = MonsterFactory.Build(i, m.transform);
+                Shapes.StripColliders(body.gameObject);
+                cfg.monsters[i].aiPrefab = SavePrefab(m, "Monster_" + i + "_" + cfg.monsters[i].name.Replace(" ", "")).GetComponent<NetworkObject>();
+            }
+
+            var ore = new GameObject("OreNode");
+            SetFlags(NO(ore), "MasterClientObject", "AllowStateAuthorityOverride");
+            ore.AddComponent<OreNode>();
+            cfg.oreNodePrefab = SavePrefab(ore, "OreNode").GetComponent<NetworkObject>();
+
+            cfg.crystalPrefab = ItemPrefab<Crystal>("Crystal", itemLayer);
+            cfg.pickaxePrefab = ItemPrefab<Pickaxe>("Pickaxe", itemLayer);
+            cfg.tntPrefab = ItemPrefab<TntItem>("TNT", itemLayer);
+            cfg.bearTrapPrefab = ItemPrefab<BearTrapItem>("BearTrap", itemLayer);
+            cfg.eggPrefab = ItemPrefab<EggItem>("Egg", itemLayer);
+
+            EditorUtility.SetDirty(cfg);
+            AssetDatabase.SaveAssets();
+        }
+
+        /// <summary>Get or add the NetworkObject (a NetworkBehaviour may already have added one).</summary>
+        static NetworkObject NO(GameObject go)
+        {
+            var no = go.GetComponent<NetworkObject>();
+            if (!no) no = go.AddComponent<NetworkObject>();
+            return no;
+        }
+
+        static NetworkObject ItemPrefab<T>(string name, int layer) where T : Grabbable
+        {
+            var go = new GameObject(name);
+            if (layer >= 0) go.layer = layer;
+            var rb = go.AddComponent<Rigidbody>(); rb.mass = 1f; rb.interpolation = RigidbodyInterpolation.Interpolate;
+            rb.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
+            SetFlags(NO(go), "AllowStateAuthorityOverride");
+            go.AddComponent<NetworkTransform>();
+            go.AddComponent<T>();
+            return SavePrefab(go, name).GetComponent<NetworkObject>();
+        }
+
+        static GameObject SavePrefab(GameObject go, string name)
+        {
+            Persist(go);
+            var path = $"{PrefabDir}/{name}.prefab";
+            var saved = PrefabUtility.SaveAsPrefabAsset(go, path);
+            Object.DestroyImmediate(go);
+            return saved;
+        }
+
+        /// <summary>Sets NetworkObject flags by name via reflection so this builder compiles against any Fusion 2.x.
+        /// If it can't, it logs which checkboxes to tick by hand.</summary>
+        static void SetFlags(NetworkObject no, params string[] names)
+        {
+            var t = no.GetType();
+            const BindingFlags BF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            var field = t.GetField("Flags", BF);
+            bool ok = false;
+            if (field != null && field.FieldType.IsEnum)
+            {
+                long v = Convert.ToInt64(field.GetValue(no));
+                foreach (var n in names)
+                    if (Enum.IsDefined(field.FieldType, n)) { v |= Convert.ToInt64(Enum.Parse(field.FieldType, n)); ok = true; }
+                field.SetValue(no, Enum.ToObject(field.FieldType, v));
+            }
+            foreach (var n in names)
+            {
+                var p = t.GetProperty("Is" + n, BF) ?? t.GetProperty(n, BF);
+                if (p != null && p.CanWrite && p.PropertyType == typeof(bool)) { p.SetValue(no, true); ok = true; }
+            }
+            if (!ok) Debug.LogWarning($"[Crawlers] On '{no.name}' tick these NetworkObject options by hand: {string.Join(", ", names)}");
+        }
+
+        // ------------------------------------------------------------------ lighting
+        static void SetupLighting()
+        {
+            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
+            RenderSettings.ambientSkyColor = new Color(.16f, .2f, .32f);
+            RenderSettings.ambientEquatorColor = new Color(.09f, .1f, .16f);
+            RenderSettings.ambientGroundColor = new Color(.04f, .04f, .06f);
+            RenderSettings.fog = true;
+            RenderSettings.fogMode = FogMode.ExponentialSquared;
+            RenderSettings.fogColor = new Color(.06f, .08f, .13f);
+            RenderSettings.fogDensity = .028f;
+            RenderSettings.skybox = null;
+
+            var moon = new GameObject("Moonlight").AddComponent<Light>();
+            moon.type = LightType.Directional;
+            moon.color = new Color(.55f, .65f, .95f);
+            moon.intensity = .35f;
+            moon.shadows = LightShadows.Soft;
+            moon.transform.rotation = Quaternion.Euler(38, -30, 0);
+        }
+
+        // ------------------------------------------------------------------ ground
+        static float Height(float x, float z)
+        {
+            float d = new Vector2(x, z).magnitude;
+            float lobby = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(20f, 28f, d));
+            float mine = (Mathf.Abs(x) < 14f && z > 98f) ? 0f : 1f;
+            float n = (Mathf.PerlinNoise(x * .045f + 10f, z * .045f + 3f) - .4f) * 2.2f + Mathf.PerlinNoise(x * .2f, z * .2f) * .25f;
+            float path = Mathf.Abs(x - PathX(z)) < 3f ? .3f : 1f;
+            return Mathf.Max(0f, n) * lobby * mine * path;
+        }
+
+        static float PathX(float z) => Mathf.Sin(z / 14f) * 6f;
+
+        static void BuildGround(Transform world)
+        {
+            var snow = Mats.Lit(new Color(.86f, .9f, .97f), .35f);
+            var mesh = MeshGen.Ground(-80, 80, -40, 160, 2f, Height);
+            var g = Shapes.MeshObj(mesh, world, Vector3.zero, Vector3.one, snow, false, null, "Ground");
+            g.AddComponent<MeshCollider>().sharedMesh = mesh;
+
+            // world edge: invisible walls behind a ring of dense trees
+            Wall(world, new Vector3(0, 10, -40), new Vector3(160, 20, 1));
+            Wall(world, new Vector3(0, 10, 160), new Vector3(160, 20, 1));
+            Wall(world, new Vector3(-80, 10, 60), new Vector3(1, 20, 200));
+            Wall(world, new Vector3(80, 10, 60), new Vector3(1, 20, 200));
+            for (int i = 0; i < 120; i++)
+            {
+                float t = i / 120f; Vector3 p;
+                if (i < 30) p = new Vector3(Mathf.Lerp(-78, 78, t * 4), 0, -38);
+                else if (i < 60) p = new Vector3(Mathf.Lerp(-78, 78, (t - .25f) * 4), 0, 157);
+                else if (i < 90) p = new Vector3(-77, 0, Mathf.Lerp(-38, 157, (t - .5f) * 4));
+                else p = new Vector3(77, 0, Mathf.Lerp(-38, 157, (t - .75f) * 4));
+                PropFactory.Tree(world, p + new Vector3(Random.Range(-2f, 2f), Height(p.x, p.z), Random.Range(-2f, 2f)), Random.Range(1.6f, 2.4f), false, i + 500);
+            }
+        }
+
+        static void Wall(Transform parent, Vector3 pos, Vector3 size)
+        {
+            var w = new GameObject("InvisibleWall"); w.transform.SetParent(parent, false); w.transform.localPosition = pos;
+            w.AddComponent<BoxCollider>().size = size;
+        }
+
+        static GameObject Zone(ZoneType type, Vector3 center, Vector3 size, Transform parent, IList<Vector3> spawns = null, IList<float> yaws = null)
+        {
+            var z = new GameObject("Zone_" + type);
+            z.transform.SetParent(parent, false);
+            z.transform.position = center;
+            var zv = z.AddComponent<ZoneVolume>();
+            zv.type = type; zv.size = size;
+            if (spawns != null)
+            {
+                zv.spawnPoints = new Transform[spawns.Count];
+                for (int i = 0; i < spawns.Count; i++)
+                {
+                    var s = new GameObject("Spawn" + i).transform; s.SetParent(z.transform, false);
+                    s.position = spawns[i];
+                    s.rotation = Quaternion.Euler(0, yaws != null && i < yaws.Count ? yaws[i] : 0, 0);
+                    zv.spawnPoints[i] = s;
+                }
+            }
+            return z;
+        }
+
+        static void FaceAwayFrom(Transform t, Vector3 viewer)
+        {
+            var d = t.position - viewer; d.y = 0;
+            if (d.sqrMagnitude > .01f) t.rotation = Quaternion.LookRotation(d);
+        }
+
+        static GameObject Place<T>(string name, Vector3 pos, Vector3 viewer) where T : Component
+        {
+            var go = new GameObject(name);
+            go.transform.position = pos;
+            FaceAwayFrom(go.transform, viewer);
+            go.AddComponent<T>();
+            return go;
+        }
+
+        // ------------------------------------------------------------------ lobby (the lodge)
+        static void BuildLobby(Transform world)
+        {
+            var lobby = new GameObject("Lobby").transform; lobby.SetParent(world, false);
+            Vector3 c = Vector3.zero;
+
+            // fence ring with a gap to the north (the way into the woods)
+            const float R = 19f; int segs = 28;
+            for (int i = 0; i < segs; i++)
+            {
+                float a0 = i / (float)segs * Mathf.PI * 2f, a1 = (i + 1) / (float)segs * Mathf.PI * 2f;
+                float mid = (a0 + a1) * .5f;
+                if (Mathf.Abs(Mathf.DeltaAngle(mid * Mathf.Rad2Deg, 90f)) < 10f) continue;
+                var p0 = new Vector3(Mathf.Cos(a0) * R, 0, Mathf.Sin(a0) * R);
+                var p1 = new Vector3(Mathf.Cos(a1) * R, 0, Mathf.Sin(a1) * R);
+                PropFactory.FenceRun(lobby, p0, p1);
+                if (i % 2 == 0) PropFactory.LightString(lobby, p0 + Vector3.up * 1.7f, p1 + Vector3.up * 1.7f, .2f, 8, i);
+            }
+
+            // gate to the woods
+            var gate = new GameObject("WoodsGate").transform; gate.SetParent(lobby, false); gate.localPosition = new Vector3(0, 0, R);
+            var wood = Mats.Lit(PropFactory.DarkWood, .1f);
+            for (int s = -1; s <= 1; s += 2) Shapes.Prim(PrimitiveType.Cube, gate, new Vector3(s * 2.6f, 2f, 0), new Vector3(.4f, 4f, .4f), wood, true);
+            Shapes.Prim(PrimitiveType.Cube, gate, new Vector3(0, 4.1f, 0), new Vector3(5.8f, .5f, .5f), wood, true);
+            var sign = Shapes.Text(gate, "THE WOODS", new Vector3(0, 4.1f, -.3f), .35f, new Color(.9f, .3f, .25f));
+            PropFactory.CandyCane(lobby, new Vector3(-3.4f, 0, R - 1f), 2.2f, 0);
+            PropFactory.CandyCane(lobby, new Vector3(3.4f, 0, R - 1f), 2.2f, 180);
+            PropFactory.LampPost(lobby, new Vector3(-4.5f, 0, R - 1.5f), new Color(1f, .75f, .45f), false);
+            PropFactory.LampPost(lobby, new Vector3(4.5f, 0, R - 1.5f), new Color(1f, .75f, .45f), false);
+
+            // the lodge
+            PropFactory.Cabin(lobby, new Vector3(0, 0, -14), 0, new Vector3(12, 4.2f, 7), true);
+            var title = Shapes.Text(lobby, "CRAWLERS VR", new Vector3(0, 6.9f, -10.2f), .9f, new Color(.95f, .2f, .2f), TextAnchor.MiddleCenter, "Title");
+            title.transform.localRotation = Quaternion.Euler(0, 180, 0);   // read from inside the lobby
+
+            // big tree, presents, snowmen, lamps
+            PropFactory.BigChristmasTree(lobby, new Vector3(0, 0, 5));
+            for (int i = 0; i < 9; i++)
+            {
+                float a = i / 9f * Mathf.PI * 2f;
+                PropFactory.Present(lobby, new Vector3(Mathf.Cos(a) * 4.3f, 0, 5 + Mathf.Sin(a) * 4.3f), Random.Range(.35f, .7f), i);
+            }
+            PropFactory.Snowman(lobby, new Vector3(12, 0, -8), -130, false);
+            PropFactory.Snowman(lobby, new Vector3(-13, 0, 10), 120, false);
+            PropFactory.LampPost(lobby, new Vector3(-12, 0, -11), new Color(1f, .75f, .45f), false);
+            PropFactory.LampPost(lobby, new Vector3(12, 0, 11), new Color(1f, .75f, .45f), false);
+
+            // interactive stations (they build their own models when the game runs)
+            Place<Campfire>("Campfire", new Vector3(-6, 0, -4), c).transform.SetParent(lobby, true);
+            Place<LobbyComputer>("Computer", new Vector3(-8.6f, 0, -6.2f), new Vector3(-6, 0, -4)).transform.SetParent(lobby, true);
+            Place<Leaderboard>("Leaderboard", new Vector3(7.5f, 0, -8.5f), c).transform.SetParent(lobby, true);
+            Place<ShopStand>("Shop", new Vector3(11.5f, 0, 2f), c).transform.SetParent(lobby, true);
+            Place<LibraryShelf>("Library", new Vector3(-11.5f, 0, 1f), c).transform.SetParent(lobby, true);
+            var disposal = new GameObject("DisposalMachine"); disposal.transform.position = new Vector3(8f, 0, 12f);
+            disposal.transform.rotation = Quaternion.LookRotation((c - disposal.transform.position).normalized);   // front (+Z) faces the lobby
+            disposal.AddComponent<DisposalMachine>(); disposal.transform.SetParent(lobby, true);
+
+            // Be the Monster queue ring
+            var ring = new GameObject("BeTheMonsterRing").transform; ring.SetParent(lobby, false); ring.position = new Vector3(-8f, 0, 12f);
+            Shapes.Prim(PrimitiveType.Cylinder, ring, new Vector3(0, .02f, 0), new Vector3(3.4f, .02f, 3.4f), Mats.Lit(new Color(.7f, .02f, .04f), .4f, 1.8f), true);
+            Shapes.Prim(PrimitiveType.Cylinder, ring, new Vector3(0, .03f, 0), new Vector3(2.8f, .02f, 2.8f), Mats.Lit(new Color(.12f, .01f, .02f), .3f), false);
+            var rl = new GameObject("RingLight").AddComponent<Light>(); rl.transform.SetParent(ring, false); rl.transform.localPosition = Vector3.up * 1.5f;
+            rl.type = LightType.Point; rl.color = new Color(1f, .15f, .1f); rl.range = 6f; rl.intensity = 1.5f;
+            rl.gameObject.AddComponent<Flicker>().target = rl;
+            Zone(ZoneType.BtmQueue, ring.position, new Vector3(3.4f, 4f, 3.4f), lobby);
+
+            // safe-zone volume + spawn points around the tree
+            var spawns = new List<Vector3>(); var yaws = new List<float>();
+            for (int i = 0; i < 8; i++)
+            {
+                float a = i / 8f * Mathf.PI * 2f;
+                spawns.Add(new Vector3(Mathf.Cos(a) * 7.5f, .05f, 5 + Mathf.Sin(a) * 7.5f));
+                yaws.Add(Mathf.Atan2(-Mathf.Cos(a), -Mathf.Sin(a)) * Mathf.Rad2Deg);   // face the tree
+            }
+            Zone(ZoneType.Lobby, new Vector3(0, -1, 0), new Vector3(40, 14, 40), lobby, spawns, yaws);
+
+            // monsters can never path in here
+            var block = new GameObject("NoMonstersInLobby"); block.transform.SetParent(lobby, false);
+            var vol = block.AddComponent<NavMeshModifierVolume>();
+            vol.center = new Vector3(0, 2, 0); vol.size = new Vector3(46, 14, 46); vol.area = 1;   // Not Walkable
+        }
+
+        // ------------------------------------------------------------------ woods
+        static void BuildWoods(Transform world)
+        {
+            var woods = new GameObject("Woods").transform; woods.SetParent(world, false);
+            int placed = 0, tries = 0;
+            while (placed < 190 && tries++ < 4000)
+            {
+                var p = new Vector3(Random.Range(-74f, 74f), 0, Random.Range(-35f, 150f));
+                if (p.magnitude < 24f) continue;                                    // lobby
+                if (Mathf.Abs(p.x - PathX(p.z)) < 3.5f && p.z > 15f && p.z < 104f) continue;   // keep the path open
+                if (Mathf.Abs(p.x) < 16f && p.z > 96f) continue;                    // mine hill
+                p.y = Height(p.x, p.z) - .1f;
+                PropFactory.Tree(woods, p, Random.Range(1.1f, 2.3f), Random.value < .06f, placed);
+                placed++;
+            }
+            for (int i = 0; i < 45; i++)
+            {
+                var p = new Vector3(Random.Range(-72f, 72f), 0, Random.Range(-30f, 145f));
+                if (p.magnitude < 24f || (Mathf.Abs(p.x) < 16f && p.z > 96f)) continue;
+                p.y = Height(p.x, p.z);
+                PropFactory.Rock(woods, p, Random.Range(.6f, 1.8f), i);
+            }
+            // eerie stuff along the trail
+            for (int i = 0; i < 9; i++)
+            {
+                float z = 26 + i * 9f;
+                var lp = new Vector3(PathX(z) + (i % 2 == 0 ? 3.2f : -3.2f), Height(PathX(z) + 3, z), z);
+                PropFactory.LampPost(woods, lp, i % 3 == 0 ? new Color(1f, .25f, .2f) : new Color(1f, .75f, .45f), true);
+            }
+            for (int i = 0; i < 9; i++)
+            {
+                var p = new Vector3(Random.Range(-60f, 60f), 0, Random.Range(30f, 140f));
+                if (Mathf.Abs(p.x) < 16f && p.z > 96f) continue;
+                PropFactory.Snowman(woods, p + Vector3.up * Height(p.x, p.z), Random.Range(0, 360f), true);
+            }
+            for (int i = 0; i < 22; i++)
+            {
+                var p = new Vector3(Random.Range(-65f, 65f), 0, Random.Range(25f, 140f));
+                if (Mathf.Abs(p.x) < 16f && p.z > 96f) continue;
+                PropFactory.Present(woods, p + Vector3.up * Height(p.x, p.z), Random.Range(.3f, .8f), 100 + i);
+            }
+            // abandoned cabins
+            PropFactory.Cabin(woods, new Vector3(-38, Height(-38, 52), 52), 70, new Vector3(7, 3.4f, 6), false);
+            PropFactory.Cabin(woods, new Vector3(40, Height(40, 72), 72), -110, new Vector3(8, 3.6f, 6), false);
+            PropFactory.Cabin(woods, new Vector3(-30, Height(-30, 118), 118), 160, new Vector3(6, 3.2f, 5), true);
+            // broken sleigh
+            var sleigh = new GameObject("BrokenSleigh").transform; sleigh.SetParent(woods, false);
+            sleigh.position = new Vector3(22, Height(22, 40), 40); sleigh.rotation = Quaternion.Euler(0, 30, 12);
+            var red = Mats.Lit(new Color(.55f, .04f, .05f), .4f); var gold = Mats.Lit(new Color(.8f, .65f, .2f), .7f, 0, .7f);
+            Shapes.Prim(PrimitiveType.Cube, sleigh, new Vector3(0, .8f, 0), new Vector3(1.8f, .9f, 3f), red, true);
+            Shapes.Prim(PrimitiveType.Cube, sleigh, new Vector3(0, 1.4f, -1f), new Vector3(1.8f, 1f, .4f), red, true);
+            for (int s = -1; s <= 1; s += 2) Shapes.Prim(PrimitiveType.Cube, sleigh, new Vector3(s * .8f, .15f, 0), new Vector3(.12f, .1f, 3.6f), gold, true);
+            Fx_Splat(sleigh.position + new Vector3(1.5f, 0, 1f));
+
+            // zone + monster spawn points deep in the woods
+            var spawns = new List<Vector3>();
+            for (int i = 0; i < 14; i++)
+            {
+                var p = new Vector3(Random.Range(-60f, 60f), 0, Random.Range(50f, 140f));
+                if (Mathf.Abs(p.x) < 16f && p.z > 96f) p.x += 30f * Mathf.Sign(p.x + .01f);
+                p.y = Height(p.x, p.z) + .1f;
+                spawns.Add(p);
+            }
+            Zone(ZoneType.Woods, new Vector3(0, -2, 85), new Vector3(150, 30, 130), woods, spawns);
+        }
+
+        static void Fx_Splat(Vector3 at)
+        {
+            Shapes.Prim(PrimitiveType.Cylinder, null, at + Vector3.up * .02f, new Vector3(1.6f, .005f, 1.1f), Mats.Lit(new Color(.3f, 0f, .02f), .7f), false, null, "OldBloodStain");
+        }
+
+        // ------------------------------------------------------------------ mines
+        static void BuildMines(Transform world)
+        {
+            var mines = new GameObject("Mines").transform; mines.SetParent(world, false);
+            var rockMat = Mats.Lit(new Color(.26f, .26f, .29f), .15f);
+            var beam = Mats.Lit(PropFactory.Wood, .1f);
+
+            // hill shell for looks
+            for (int i = 0; i < 40; i++)
+            {
+                var p = new Vector3(Random.Range(-15f, 15f), Random.Range(1f, 6f), Random.Range(102f, 154f));
+                if (Mathf.Abs(p.x) < 11f && p.z > 106f) p.x = Mathf.Sign(p.x + .01f) * Random.Range(11.5f, 15f);
+                PropFactory.Rock(mines, p, Random.Range(2.5f, 4.5f), 300 + i);
+            }
+
+            // starter mine tunnel: z 108..128, x -7..7, 5.5 high
+            Box(mines, new Vector3(-7.4f, 3, 118), new Vector3(.8f, 6, 20), rockMat);
+            Box(mines, new Vector3(7.4f, 3, 118), new Vector3(.8f, 6, 20), rockMat);
+            Box(mines, new Vector3(0, 5.9f, 118), new Vector3(15.6f, .8f, 20), rockMat);
+            Box(mines, new Vector3(-4.8f, 3, 128), new Vector3(4.4f, 6, .8f), rockMat);
+            Box(mines, new Vector3(4.8f, 3, 128), new Vector3(4.4f, 6, .8f), rockMat);
+            for (int i = 0; i < 5; i++)
+            {
+                float z = 110 + i * 4.2f;
+                Shapes.Prim(PrimitiveType.Cube, mines, new Vector3(-6.6f, 2.6f, z), new Vector3(.3f, 5.2f, .3f), beam, true);
+                Shapes.Prim(PrimitiveType.Cube, mines, new Vector3(6.6f, 2.6f, z), new Vector3(.3f, 5.2f, .3f), beam, true);
+                Shapes.Prim(PrimitiveType.Cube, mines, new Vector3(0, 5.35f, z), new Vector3(13.5f, .3f, .3f), beam, true);
+                var lantern = new GameObject("Lantern").AddComponent<Light>(); lantern.transform.SetParent(mines, false);
+                lantern.transform.position = new Vector3(i % 2 == 0 ? -6f : 6f, 3.4f, z);
+                lantern.type = LightType.Point; lantern.color = new Color(1f, .65f, .3f); lantern.range = 7f; lantern.intensity = 1.3f; lantern.shadows = LightShadows.None;
+                Shapes.Prim(PrimitiveType.Cube, mines, lantern.transform.position, new Vector3(.2f, .3f, .2f), Mats.Lit(new Color(1f, .7f, .35f), .5f, 2f));
+                if (i % 2 == 1) lantern.gameObject.AddComponent<Flicker>().target = lantern;
+            }
+            Shapes.Text(mines, "MINE", new Vector3(0, 6.6f, 107.4f), .7f, new Color(1f, .8f, .4f));
+
+            var mineOres = new GameObject("OreSpawner_Mine");
+            var mineSpawner = mineOres.AddComponent<OreSpawner>(); mineSpawner.deepMine = false;
+            SetFlags(NO(mineOres), "MasterClientObject");
+            for (int i = 0; i < 24; i++)
+            {
+                float z = 110 + (i % 12) * 1.5f;
+                float x = (i < 12 ? -6.1f : 6.1f) + Random.Range(-.3f, .3f);
+                if (i % 5 == 0) x = Random.Range(-3f, 3f);
+                OrePoint(mineOres.transform, new Vector3(x, 0, z));
+            }
+            Zone(ZoneType.Mine, new Vector3(0, -1, 117.5f), new Vector3(14, 9, 20), mines,
+                new List<Vector3> { new Vector3(0, .1f, 112), new Vector3(0, .1f, 124) });
+
+            // pickaxe rack outside the entrance
+            var rack = new GameObject("PickaxeRack"); rack.transform.position = new Vector3(-4.5f, 0, 104.5f);
+            rack.AddComponent<PickaxeRack>();
+            SetFlags(NO(rack), "MasterClientObject");
+
+            // level-20 gate and deep mine: z 128..152, x -11..11, 7 high, cold blue light
+            var gate = new GameObject("DeepMineGate"); gate.transform.position = new Vector3(0, 0, 128);
+            gate.AddComponent<LevelGate>().requiredLevel = GameConfig.I.deepMineLevel;
+            gate.AddComponent<NavMeshModifier>().ignoreFromBuild = true;
+            gate.transform.SetParent(mines, true);
+
+            Box(mines, new Vector3(-11.4f, 3.5f, 140), new Vector3(.8f, 7, 24), rockMat);
+            Box(mines, new Vector3(11.4f, 3.5f, 140), new Vector3(.8f, 7, 24), rockMat);
+            Box(mines, new Vector3(0, 7.4f, 140), new Vector3(23.6f, .8f, 24), rockMat);
+            Box(mines, new Vector3(0, 3.5f, 152.4f), new Vector3(23.6f, 7, .8f), rockMat);
+            Box(mines, new Vector3(-9.2f, 3.5f, 128.4f), new Vector3(4.4f, 7, .8f), rockMat);
+            Box(mines, new Vector3(9.2f, 3.5f, 128.4f), new Vector3(4.4f, 7, .8f), rockMat);
+            for (int i = 0; i < 6; i++)
+            {
+                var l = new GameObject("DeepGlow").AddComponent<Light>(); l.transform.SetParent(mines, false);
+                l.transform.position = new Vector3(i % 2 == 0 ? -8f : 8f, 4.5f, 131 + i * 3.7f);
+                l.type = LightType.Point; l.color = i % 2 == 0 ? new Color(.3f, .6f, 1f) : new Color(.3f, 1f, .55f); l.range = 9f; l.intensity = 1.4f; l.shadows = LightShadows.None;
+            }
+            var deepOres = new GameObject("OreSpawner_Deep");
+            var deepSpawner = deepOres.AddComponent<OreSpawner>(); deepSpawner.deepMine = true;
+            SetFlags(NO(deepOres), "MasterClientObject");
+            for (int i = 0; i < 26; i++)
+            {
+                Vector3 p;
+                if (i < 9) p = new Vector3(-10.2f, 0, 131 + i * 2.4f);
+                else if (i < 18) p = new Vector3(10.2f, 0, 131 + (i - 9) * 2.4f);
+                else p = new Vector3(Random.Range(-7f, 7f), 0, Random.Range(134f, 151f));
+                OrePoint(deepOres.transform, p);
+            }
+            Zone(ZoneType.DeepMine, new Vector3(0, -1, 140.5f), new Vector3(22, 10, 23), mines,
+                new List<Vector3> { new Vector3(0, .1f, 140), new Vector3(0, .1f, 148) });
+        }
+
+        static void OrePoint(Transform parent, Vector3 p)
+        {
+            var t = new GameObject("OrePoint").transform; t.SetParent(parent, false);
+            t.position = p; t.rotation = Quaternion.Euler(0, Random.Range(0, 360f), 0);
+        }
+
+        static GameObject Box(Transform parent, Vector3 pos, Vector3 size, Material m) =>
+            Shapes.Prim(PrimitiveType.Cube, parent, pos, size, m, true, null, "Rockwall");
+
+        // ------------------------------------------------------------------ Be the Monster arena
+        static void BuildArena(Transform world)
+        {
+            var arena = new GameObject("BeTheMonsterArena").transform; arena.SetParent(world, false);
+            arena.position = ArenaCenter;
+            var snow = Mats.Lit(new Color(.82f, .86f, .93f), .3f);
+            var groundMesh = MeshGen.Ground(-45, 45, -45, 45, 2f, (x, z) => Mathf.Max(0f, Mathf.PerlinNoise(x * .08f + 50, z * .08f) - .45f) * 1.4f);
+            var g = Shapes.MeshObj(groundMesh, arena, Vector3.zero, Vector3.one, snow, false, null, "ArenaGround");
+            g.AddComponent<MeshCollider>().sharedMesh = groundMesh;
+
+            const float R = 34f; int segs = 32;
+            for (int i = 0; i < segs; i++)
+            {
+                float a0 = i / (float)segs * Mathf.PI * 2f, a1 = (i + 1) / (float)segs * Mathf.PI * 2f;
+                var p0 = ArenaCenter + new Vector3(Mathf.Cos(a0) * R, 0, Mathf.Sin(a0) * R);
+                var p1 = ArenaCenter + new Vector3(Mathf.Cos(a1) * R, 0, Mathf.Sin(a1) * R);
+                var f = PropFactory.FenceRun(arena, p0 - ArenaCenter, p1 - ArenaCenter, 2.6f);
+                var w = new GameObject("ArenaWall"); w.transform.SetParent(arena, false);
+                w.transform.localPosition = (p0 + p1) * .5f - ArenaCenter + Vector3.up * 6f;
+                w.transform.rotation = Quaternion.LookRotation(p1 - p0);
+                w.AddComponent<BoxCollider>().size = new Vector3(.5f, 12f, Vector3.Distance(p0, p1) + .5f);
+            }
+            // abandoned Christmas village
+            for (int i = 0; i < 6; i++)
+            {
+                float a = i / 6f * Mathf.PI * 2f + .3f;
+                var p = new Vector3(Mathf.Cos(a) * 19f, 0, Mathf.Sin(a) * 19f);
+                PropFactory.Cabin(arena, p, -a * Mathf.Rad2Deg - 90f, new Vector3(Random.Range(5f, 8f), 3.4f, Random.Range(5f, 7f)), i % 2 == 0);
+            }
+            for (int i = 0; i < 42; i++)
+            {
+                var p = new Vector3(Random.Range(-31f, 31f), 0, Random.Range(-31f, 31f));
+                if (p.magnitude > 31f || p.magnitude < 6f) continue;
+                PropFactory.Tree(arena, p, Random.Range(1f, 1.9f), Random.value < .1f, 700 + i);
+            }
+            for (int i = 0; i < 14; i++)
+            {
+                var p = new Vector3(Random.Range(-28f, 28f), 0, Random.Range(-28f, 28f));
+                if (p.magnitude > 30f) continue;
+                if (i % 2 == 0) PropFactory.Rock(arena, p, Random.Range(.7f, 1.6f), 900 + i);
+                else PropFactory.Present(arena, p, Random.Range(.4f, 1f), 950 + i);
+            }
+            var deadTree = PropFactory.Tree(arena, Vector3.zero, 2.6f, true, 4242);
+            deadTree.name = "VillageTree";
+            for (int i = 0; i < 6; i++)
+            {
+                float a = i / 6f * Mathf.PI * 2f;
+                PropFactory.LampPost(arena, new Vector3(Mathf.Cos(a) * 11f, 0, Mathf.Sin(a) * 11f), new Color(1f, .2f, .15f), true);
+            }
+
+            var spawns = new List<Vector3>(); var yaws = new List<float>();
+            for (int i = 0; i < 12; i++)
+            {
+                float a = i / 12f * Mathf.PI * 2f;
+                spawns.Add(ArenaCenter + new Vector3(Mathf.Cos(a) * 25f, .2f, Mathf.Sin(a) * 25f));
+                yaws.Add(Mathf.Atan2(-Mathf.Cos(a), -Mathf.Sin(a)) * Mathf.Rad2Deg);
+            }
+            Zone(ZoneType.BtmArena, ArenaCenter + Vector3.down, new Vector3(72, 25, 72), arena, spawns, yaws);
+        }
+
+        // ------------------------------------------------------------------ VR rig
+        static void BuildRig()
+        {
+            int playerLayer = Mathf.Max(0, LayerMask.NameToLayer("CrawlersPlayer"));
+            var rig = new GameObject("PlayerRig");
+            rig.layer = playerLayer;
+            rig.transform.position = new Vector3(0, 0, -2);
+            var rb = rig.AddComponent<Rigidbody>(); rb.mass = 1f; rb.freezeRotation = true;
+
+            var ts = new GameObject("TrackingSpace").transform; ts.SetParent(rig.transform, false);
+            var head = new GameObject("Head"); head.tag = "MainCamera"; head.transform.SetParent(ts, false);
+            head.transform.localPosition = new Vector3(0, 1.6f, 0);
+            var cam = head.AddComponent<Camera>();
+            cam.nearClipPlane = .03f; cam.farClipPlane = 160f;
+            cam.clearFlags = CameraClearFlags.SolidColor; cam.backgroundColor = RenderSettings.fogColor;
+            cam.allowHDR = false;
+            head.AddComponent<AudioListener>();
+            head.AddComponent<XRNodePose>().node = UnityEngine.XR.XRNode.CenterEye;
+            head.AddComponent<Headlight>();
+            head.AddComponent<Hud>();
+            var headCol = new GameObject("HeadCollider"); headCol.layer = playerLayer; headCol.transform.SetParent(head.transform, false);
+            var hc = headCol.AddComponent<SphereCollider>(); hc.radius = .14f;
+
+            var lc = new GameObject("LeftController"); lc.transform.SetParent(ts, false); lc.transform.localPosition = new Vector3(-.25f, 1.1f, .3f);
+            lc.AddComponent<XRNodePose>().node = UnityEngine.XR.XRNode.LeftHand;
+            var rc = new GameObject("RightController"); rc.transform.SetParent(ts, false); rc.transform.localPosition = new Vector3(.25f, 1.1f, .3f);
+            rc.AddComponent<XRNodePose>().node = UnityEngine.XR.XRNode.RightHand;
+
+            var body = new GameObject("BodyCollider"); body.layer = playerLayer; body.transform.SetParent(rig.transform, false);
+            var bc = body.AddComponent<CapsuleCollider>(); bc.height = 1.4f; bc.radius = .18f;
+
+            var lh = new GameObject("LeftHand"); var lg = lh.AddComponent<HandGrabber>(); lg.hand = Hand.Left; lh.AddComponent<PokeRay>().hand = Hand.Left;
+            var rh = new GameObject("RightHand"); var rg = rh.AddComponent<HandGrabber>(); rg.hand = Hand.Right; rh.AddComponent<PokeRay>().hand = Hand.Right;
+
+            var loco = rig.AddComponent<GorillaLocomotion>();
+            loco.trackingSpace = ts; loco.head = head.transform;
+            loco.leftController = lc.transform; loco.rightController = rc.transform;
+            loco.leftHandFollower = lh.transform; loco.rightHandFollower = rh.transform;
+            loco.headCollider = hc; loco.bodyCollider = bc; loco.body = rb;
+            rig.AddComponent<DeathSequence>();
+            rig.AddComponent<PlayerMonster>();
+            rig.AddComponent<PunchHands>();
+            rig.AddComponent<Heartbeat>();
+            rig.AddComponent<WristDevice>();
+        }
+
+        // ------------------------------------------------------------------ managers
+        static void BuildManagers()
+        {
+            var net = new GameObject("Network");
+            net.AddComponent<NetworkBootstrap>();
+            net.AddComponent<AntiCheat>();
+            net.AddComponent<MicLevel>();
+            net.AddComponent<Ambience>();
+            net.AddComponent<Snowfall>();
+
+            var mm = new GameObject("MatchManager");
+            mm.transform.position = new Vector3(-8f, 0, 12f);
+            FaceAwayFrom(mm.transform, Vector3.zero);
+            var matchManager = mm.AddComponent<MatchManager>();
+            SetFlags(NO(mm), "MasterClientObject");
+            var ms = new GameObject("MonsterSpawn").transform; ms.position = ArenaCenter + new Vector3(0, .2f, -27f); ms.rotation = Quaternion.identity;
+            matchManager.monsterSpawn = ms;
+
+            var dir = new GameObject("MonsterDirector");
+            dir.AddComponent<MonsterDirector>();
+            SetFlags(NO(dir), "MasterClientObject");
+        }
+
+        // ------------------------------------------------------------------ navmesh
+        static void BakeNavMesh()
+        {
+            var go = new GameObject("NavMesh");
+            var s = go.AddComponent<NavMeshSurface>();
+            s.collectObjects = CollectObjects.All;
+            s.useGeometry = NavMeshCollectGeometry.PhysicsColliders;
+            s.layerMask = Layers.WorldMask;
+            s.BuildNavMesh();
+            if (s.navMeshData)
+            {
+                var path = Gen + "/NavMesh.asset";
+                AssetDatabase.DeleteAsset(path);
+                AssetDatabase.CreateAsset(s.navMeshData, path);
+            }
+        }
+
+        // ------------------------------------------------------------------ helpers
+        static void MarkStatic(GameObject root)
+        {
+            var flags = StaticEditorFlags.BatchingStatic | StaticEditorFlags.OccluderStatic | StaticEditorFlags.OccludeeStatic;
+            foreach (var t in root.GetComponentsInChildren<Transform>(true))
+            {
+                if (t.GetComponent<Light>() || t.GetComponent<MonoBehaviour>()) continue;
+                GameObjectUtility.SetStaticEditorFlags(t.gameObject, flags);
+            }
+        }
+
+        /// <summary>Saves every generated mesh, material and texture under the object as assets so the
+        /// scene and prefabs keep them.</summary>
+        static void Persist(GameObject root)
+        {
+            foreach (var mf in root.GetComponentsInChildren<MeshFilter>(true)) SaveAsset(mf.sharedMesh, "asset");
+            foreach (var mc in root.GetComponentsInChildren<MeshCollider>(true)) SaveAsset(mc.sharedMesh, "asset");
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+                foreach (var m in r.sharedMaterials)
+                {
+                    if (!m) continue;
+                    if (m.mainTexture) SaveAsset(m.mainTexture, "asset");
+                    SaveAsset(m, "mat");
+                }
+        }
+
+        static void SaveAsset(Object o, string ext)
+        {
+            if (!o || AssetDatabase.Contains(o)) return;
+            string safe = string.Concat((o.name ?? "gen").Split(Path.GetInvalidFileNameChars())).Replace(" ", "_");
+            if (safe.Length > 40) safe = safe.Substring(0, 40);
+            string path = AssetDatabase.GenerateUniqueAssetPath($"{Gen}/{safe}_{assetCounter++}.{ext}");
+            AssetDatabase.CreateAsset(o, path);
+        }
+
+        // ------------------------------------------------------------------ Quest settings
+        [MenuItem("Crawlers VR/Apply Quest Settings", priority = 1)]
+        public static void ApplyQuestSettings()
+        {
+            if (EditorUserBuildSettings.activeBuildTarget != BuildTarget.Android)
+                EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.Android, BuildTarget.Android);
+            PlayerSettings.companyName = "CrawlersVR";
+            PlayerSettings.productName = "CRAWLERS VR";
+            PlayerSettings.SetApplicationIdentifier(UnityEditor.Build.NamedBuildTarget.Android, "com.crawlersvr.game");
+            PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel29;
+            PlayerSettings.SetScriptingBackend(UnityEditor.Build.NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
+            PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+            PlayerSettings.colorSpace = ColorSpace.Linear;
+            PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
+            PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { UnityEngine.Rendering.GraphicsDeviceType.Vulkan });
+            PlayerSettings.Android.forceInternetPermission = true;
+            PlayerSettings.defaultInterfaceOrientation = UIOrientation.LandscapeLeft;
+            EditorUserBuildSettings.androidBuildSubtarget = MobileTextureSubtarget.ASTC;
+            QualitySettings.shadowDistance = 30f;
+            QualitySettings.antiAliasing = 4;
+            Debug.Log("[Crawlers] Quest settings applied. In Project Settings > XR Plug-in Management (Android tab) enable OpenXR with the Meta Quest feature group.");
+            EditorUtility.DisplayDialog("Crawlers VR", "Android/Quest settings applied.\n\nLast step by hand: Project Settings > XR Plug-in Management > Android tab > tick OpenXR, then under OpenXR tick the Meta Quest feature group and add the Oculus Touch Controller profile.", "OK");
+        }
+    }
+}
